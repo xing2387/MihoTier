@@ -3,6 +3,7 @@
 use easytier::instance::factory::{
     native_instance_manager_with_runtime, NativeInstanceManager,
 };
+use easytier_core::config::normalize_secure_mode_config;
 use easytier_core::config::toml::{ConfigLoader, TomlConfig};
 use easytier_core::instance::manager::ConfigFileControl;
 use easytier_proto::common::NatType;
@@ -125,7 +126,13 @@ pub extern "system" fn Java_top_xing2387_mihotier_easytier_EasyTierNative_native
     };
 
     let validation_msg = match TomlConfig::new_from_str(&toml_str) {
-        Ok(_) => String::new(),
+        Ok(cfg) => match cfg.get_secure_mode() {
+            Some(secure_mode) => match normalize_secure_mode_config(secure_mode) {
+                Ok(_) => String::new(),
+                Err(err) => format!("{:#}", err),
+            },
+            None => String::new(),
+        },
         Err(err) => format!("{:#}", err),
     };
 
@@ -157,6 +164,17 @@ pub extern "system" fn Java_top_xing2387_mihotier_easytier_EasyTierNative_native
 
     let parsed = match TomlConfig::new_from_str(&toml_str) {
         Ok(cfg) => {
+            if let Some(secure_mode) = cfg.get_secure_mode() {
+                match normalize_secure_mode_config(secure_mode) {
+                    Ok(normalized) => cfg.set_secure_mode(Some(normalized)),
+                    Err(err) => {
+                        let msg = format!("Invalid secure_mode config: {:#}", err);
+                        log::error!("{}", msg);
+                        *LAST_ERROR.lock().unwrap() = msg;
+                        return -2;
+                    }
+                }
+            }
             let mut flags = cfg.get_flags();
             flags.no_tun = false;
             cfg.set_flags(flags);

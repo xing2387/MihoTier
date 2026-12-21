@@ -89,6 +89,8 @@ import java.util.concurrent.TimeUnit
 @Composable
 fun AppSelectionScreen(
     isRunning: Boolean = false,
+    isWifiBypassed: Boolean = false,
+    bypassedWifiSsid: String = "",
     trafficStats: TrafficStats = TrafficStats(),
     onToggleVpn: () -> Unit = {},
     onNavigateToClash: () -> Unit,
@@ -346,10 +348,12 @@ fun AppSelectionScreen(
                 }
 
                 // Right Action Row (Tunnel status pill & App Settings button)
-                val anyTunActive = isRunning || easyTierRuntime.isRunning
+                val anyTunActive = isRunning || isWifiBypassed || easyTierRuntime.isRunning
                 val tunStatusLabel = when {
                     isRunning && easyTierRuntime.isRunning -> "已连接 DUO"
                     isRunning -> "已连接 Mihomo"
+                    isWifiBypassed && easyTierRuntime.isRunning -> "直连 + EasyTier"
+                    isWifiBypassed -> "Wi-Fi 直连"
                     easyTierRuntime.isRunning -> "已连接 EasyTier"
                     else -> "未连接"
                 }
@@ -357,9 +361,24 @@ fun AppSelectionScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val pillBg = when {
+                        isRunning || easyTierRuntime.isRunning -> AppTheme.colors.statusSuccessBg
+                        isWifiBypassed -> AppTheme.colors.statusWarningBg
+                        else -> AppTheme.colors.surfaceVariant
+                    }
+                    val pillTextColor = when {
+                        isRunning || easyTierRuntime.isRunning -> AppTheme.colors.statusSuccessText
+                        isWifiBypassed -> AppTheme.colors.statusWarningText
+                        else -> AppTheme.colors.textSecondary
+                    }
+                    val dotColor = when {
+                        isRunning || easyTierRuntime.isRunning -> AppTheme.colors.statusSuccessText
+                        isWifiBypassed -> AppTheme.colors.statusWarningText
+                        else -> AppTheme.colors.textMuted
+                    }
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = if (anyTunActive) AppTheme.colors.statusSuccessBg else AppTheme.colors.surfaceVariant
+                        color = pillBg
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -369,14 +388,14 @@ fun AppSelectionScreen(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (anyTunActive) AppTheme.colors.statusSuccessText else AppTheme.colors.textMuted)
+                                    .background(dotColor)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = tunStatusLabel,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (anyTunActive) AppTheme.colors.statusSuccessText else AppTheme.colors.textSecondary
+                                color = pillTextColor
                             )
                         }
                     }
@@ -599,8 +618,12 @@ fun AppSelectionScreen(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = AppTheme.colors.cardBackground),
                 border = BorderStroke(
-                    width = if (isRunning) 1.5.dp else 1.dp,
-                    color = if (isRunning) AppTheme.colors.brandPrimary else AppTheme.colors.cardBorder
+                    width = if (isRunning || isWifiBypassed) 1.5.dp else 1.dp,
+                    color = when {
+                        isRunning -> AppTheme.colors.brandPrimary
+                        isWifiBypassed -> AppTheme.colors.statusWarningText.copy(alpha = 0.5f)
+                        else -> AppTheme.colors.cardBorder
+                    }
                 ),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
             ) {
@@ -642,27 +665,43 @@ fun AppSelectionScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = if (isRunning) AppTheme.colors.statusSuccessBg else AppTheme.colors.surfaceVariant
+                                    color = when {
+                                        isRunning -> AppTheme.colors.statusSuccessBg
+                                        isWifiBypassed -> AppTheme.colors.statusWarningBg
+                                        else -> AppTheme.colors.surfaceVariant
+                                    }
                                 ) {
                                     Text(
-                                        text = if (isRunning) "运行中" else "已停止",
+                                        text = when {
+                                            isRunning -> "运行中"
+                                            isWifiBypassed -> "Wi-Fi 直连"
+                                            else -> "已停止"
+                                        },
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (isRunning) AppTheme.colors.statusSuccessText else AppTheme.colors.textMuted,
+                                        color = when {
+                                            isRunning -> AppTheme.colors.statusSuccessText
+                                            isWifiBypassed -> AppTheme.colors.statusWarningText
+                                            else -> AppTheme.colors.textMuted
+                                        },
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = "点击进入 Mihomo 控制台",
+                                text = if (isWifiBypassed) {
+                                    "当前 Wi-Fi「${bypassedWifiSsid.ifBlank { "指定网络" }}」已绕过代理直连"
+                                } else {
+                                    "点击进入 Mihomo 控制台"
+                                },
                                 fontSize = 12.5.sp,
                                 color = AppTheme.colors.textSecondary
                             )
                         }
 
                         Switch(
-                            checked = isRunning,
+                            checked = isRunning || isWifiBypassed,
                             onCheckedChange = { onToggleVpn() },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,

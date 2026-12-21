@@ -8,8 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.InetAddresses
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
+import android.net.wifi.WifiInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -30,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import mobile.Mobile
 import mobile.UidResolver
@@ -46,6 +51,7 @@ import top.xing2387.mihotier.core.storage.AndroidStorageProvider
 import top.xing2387.mihotier.core.storage.PlatformStorage
 import top.xing2387.mihotier.core.R
 import top.xing2387.mihotier.core.config.*
+import top.xing2387.mihotier.core.util.WifiNetworkDetector
 import top.xing2387.mihotier.easytier.EasyTierNative
 import top.xing2387.mihotier.easytier.SocketProtectCallback
 import java.io.File
@@ -58,6 +64,7 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     private var vpnInterface: ParcelFileDescriptor? = null
     private var easyTierVpnInterface: ParcelFileDescriptor? = null
     private val tunMutex = Mutex()
+    private val vpnStateMutex = Mutex()
     private val connectivityManager by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     }
@@ -87,8 +94,23 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     private val _isEasyTierTunActive = MutableStateFlow(false)
     override val isEasyTierTunActive: StateFlow<Boolean> = _isEasyTierTunActive.asStateFlow()
 
+    private val _isWifiBypassed = MutableStateFlow(false)
+    override val isWifiBypassed: StateFlow<Boolean> = _isWifiBypassed.asStateFlow()
+
+    private val _bypassedWifiSsid = MutableStateFlow("")
+    override val bypassedWifiSsid: StateFlow<String> = _bypassedWifiSsid.asStateFlow()
+
     private val _trafficStats = MutableStateFlow(TrafficStats())
     override val trafficStats: StateFlow<TrafficStats> = _trafficStats.asStateFlow()
+
+    @Volatile
+    private var userWantsVpnActive: Boolean = false
+
+    @Volatile
+    private var latestWifiInfo: WifiInfo? = null
+
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiEvalJob: Job? = null
 
     private val notificationManager by lazy {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -138,11 +160,13 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
         if (!PlatformStorage.isInitialized()) {
             PlatformStorage.init(AndroidStorageProvider(this))
         }
+        EasyTierNative.ensureInitialized()
         activeService = this
         CoreEngineBridge.controller = this
         CoreEngineBridge.resetTunSignatureHandler = { resetEasyTierTunSignature() }
         Log.i(TAG, "UnifiedVpnService created")
         EasyTierRepository.init(this)
+        registerWifiNetworkMonitor()
         serviceScope.launch {
             EasyTierRepository.runtimeState.collect { etState ->
                 if (_isRunning.value && !isRestartingVpn) {
@@ -155,7 +179,7 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
                 } else if (!_isRunning.value && !isRestartingVpn) {
                     syncEasyTierStandaloneTun()
                 }
-                if (_isRunning.value || etState.isRunning) {
+                if (_isRunning.value || _isWifiBypassed.value || etState.isRunning) {
                     ensureTrafficPollingStarted()
                 } else if (!isRestartingVpn) {
                     stopTrafficPollingAndNotification()
@@ -177,12 +201,13 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
             ACTION_START_VPN -> startVpn()
             ACTION_STOP_VPN -> stopVpn()
             ACTION_RESTART_VPN -> restartVpn()
+            ACTION_REEVALUATE_WIFI_BYPASS -> reevaluateWifiBypass()
             ACTION_SYNC_EASYTIER_TUN -> {
                 serviceScope.launch {
                     if (!_isRunning.value && !isRestartingVpn) {
                         syncEasyTierStandaloneTun()
                     }
-                    if (_isRunning.value || EasyTierRepository.runtimeState.value.isRunning) {
+                    if (_isRunning.value || _isWifiBypassed.value || EasyTierRepository.runtimeState.value.isRunning) {
                         ensureTrafficPollingStarted()
                     } else if (!isRestartingVpn) {
                         stopTrafficPollingAndNotification()
@@ -194,7 +219,7 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     }
 
     fun toggleVpn() {
-        if (_isRunning.value) {
+        if (userWantsVpnActive || _isRunning.value || _isWifiBypassed.value) {
             stopVpn()
         } else {
             startVpn()
@@ -202,12 +227,29 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     }
 
     fun restartVpn() {
-        if (!_isRunning.value || isRestartingVpn) return
+        if ((!userWantsVpnActive && !_isRunning.value && !_isWifiBypassed.value) || isRestartingVpn) return
         isRestartingVpn = true
         serviceScope.launch {
             try {
-                stopVpnInternal(shouldStopSelf = false)
-                startVpnInternal()
+                vpnStateMutex.withLock {
+                    val netSettings = NetworkSettingsRepository.load(this@UnifiedVpnService)
+                    val wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(this@UnifiedVpnService, latestWifiInfo)
+                    if (WifiNetworkDetector.matchesBypassRule(wifiStatus.ssid, netSettings)) {
+                        Log.i(TAG, "Wi-Fi direct bypass active for '${wifiStatus.ssid}' during restart")
+                        if (_isRunning.value) {
+                            stopVpnInternal(shouldStopSelf = false)
+                        }
+                        enterWifiBypassLocked(wifiStatus.ssid ?: "")
+                    } else {
+                        _isWifiBypassed.value = false
+                        _bypassedWifiSsid.value = ""
+                        _isBypassedServiceActive.value = false
+                        if (_isRunning.value) {
+                            stopVpnInternal(shouldStopSelf = false)
+                        }
+                        startVpnInternal()
+                    }
+                }
             } finally {
                 isRestartingVpn = false
             }
@@ -215,10 +257,152 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     }
 
     private fun startVpn() {
-        if (_isRunning.value) return
+        if (_isRunning.value && !_isWifiBypassed.value) return
+        userWantsVpnActive = true
         serviceScope.launch {
-            startVpnInternal()
+            vpnStateMutex.withLock {
+                if (!userWantsVpnActive) return@withLock
+                val netSettings = NetworkSettingsRepository.load(this@UnifiedVpnService)
+                val wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(this@UnifiedVpnService, latestWifiInfo)
+                if (WifiNetworkDetector.matchesBypassRule(wifiStatus.ssid, netSettings)) {
+                    Log.i(TAG, "Matched Wi-Fi direct bypass '${wifiStatus.ssid}' on start; staying in direct bypass standby")
+                    enterWifiBypassLocked(wifiStatus.ssid ?: "")
+                } else {
+                    _isWifiBypassed.value = false
+                    _bypassedWifiSsid.value = ""
+                    _isBypassedServiceActive.value = false
+                    startVpnInternal()
+                }
+            }
         }
+    }
+
+    fun reevaluateWifiBypass() {
+        if (!userWantsVpnActive) return
+        wifiEvalJob?.cancel()
+        wifiEvalJob = serviceScope.launch {
+            evaluateWifiBypassIfNeeded()
+        }
+    }
+
+    private fun scheduleWifiBypassEvaluation() {
+        if (!userWantsVpnActive) return
+        wifiEvalJob?.cancel()
+        wifiEvalJob = serviceScope.launch {
+            delay(400)
+            evaluateWifiBypassIfNeeded()
+        }
+    }
+
+    private suspend fun evaluateWifiBypassIfNeeded() {
+        vpnStateMutex.withLock {
+            if (!userWantsVpnActive || isRestartingVpn) return@withLock
+            val netSettings = NetworkSettingsRepository.load(this@UnifiedVpnService)
+            val wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(this@UnifiedVpnService, latestWifiInfo)
+            val matched = WifiNetworkDetector.matchesBypassRule(wifiStatus.ssid, netSettings)
+
+            if (matched) {
+                val targetSsid = wifiStatus.ssid ?: ""
+                if (_isWifiBypassed.value && !_isRunning.value && _bypassedWifiSsid.value == targetSsid) {
+                    return@withLock
+                }
+                Log.i(TAG, "Connected to direct-bypass Wi-Fi '$targetSsid', suspending Mihomo TUN")
+                if (_isRunning.value) {
+                    stopVpnInternal(shouldStopSelf = false)
+                }
+                enterWifiBypassLocked(targetSsid)
+            } else if (wifiStatus.isWifiConnected && wifiStatus.ssid == null) {
+                // Keep current state when Android hides SSID in background to avoid flapping.
+                Log.d(TAG, "Wi-Fi is connected but SSID is currently unreadable; keeping VPN bypass state")
+            } else if (_isWifiBypassed.value) {
+                val prevSsid = _bypassedWifiSsid.value
+                Log.i(TAG, "Left direct-bypass Wi-Fi '$prevSsid', resuming Mihomo VPN")
+                _isWifiBypassed.value = false
+                _bypassedWifiSsid.value = ""
+                _isBypassedServiceActive.value = false
+                if (VpnService.prepare(this@UnifiedVpnService) == null) {
+                    startVpnInternal()
+                } else {
+                    Log.w(TAG, "Cannot auto-resume VPN: VPN permission missing")
+                    userWantsVpnActive = false
+                    if (!EasyTierRepository.runtimeState.value.isRunning) {
+                        stopTrafficPollingAndNotification()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun enterWifiBypassLocked(ssid: String) {
+        setRunningState(false)
+        _isWifiBypassed.value = true
+        _bypassedWifiSsid.value = ssid
+        _isBypassedServiceActive.value = true
+        syncEasyTierStandaloneTun()
+        updateNotification(_trafficStats.value)
+        ensureTrafficPollingStarted()
+    }
+
+    private fun registerWifiNetworkMonitor() {
+        val cm = connectivityManager ?: return
+        unregisterWifiNetworkMonitor()
+        val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onAvailable(network: Network) {
+                    scheduleWifiBypassEvaluation()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    latestWifiInfo = networkCapabilities.transportInfo as? WifiInfo
+                    scheduleWifiBypassEvaluation()
+                }
+
+                override fun onLost(network: Network) {
+                    latestWifiInfo = null
+                    scheduleWifiBypassEvaluation()
+                }
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scheduleWifiBypassEvaluation()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        latestWifiInfo = networkCapabilities.transportInfo as? WifiInfo
+                    }
+                    scheduleWifiBypassEvaluation()
+                }
+
+                override fun onLost(network: Network) {
+                    latestWifiInfo = null
+                    scheduleWifiBypassEvaluation()
+                }
+            }
+        }
+
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            wifiNetworkCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register Wi-Fi network callback", e)
+        }
+    }
+
+    private fun unregisterWifiNetworkMonitor() {
+        wifiEvalJob?.cancel()
+        wifiEvalJob = null
+        val cb = wifiNetworkCallback ?: return
+        try {
+            connectivityManager?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+        wifiNetworkCallback = null
+        latestWifiInfo = null
     }
 
     private suspend fun startVpnInternal() {
@@ -578,9 +762,9 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
         if (trafficPollingJob?.isActive == true) return
         trafficPollingJob = serviceScope.launch {
             var tick = 0L
-            while (isActive && (_isRunning.value || EasyTierRepository.runtimeState.value.isRunning)) {
+            while (isActive && (_isRunning.value || _isWifiBypassed.value || EasyTierRepository.runtimeState.value.isRunning)) {
                 // Check if VPN was revoked by system without onRevoke being dispatched yet
-                if (_isRunning.value && VpnService.prepare(this@UnifiedVpnService) != null) {
+                if ((_isRunning.value || _isWifiBypassed.value) && VpnService.prepare(this@UnifiedVpnService) != null) {
                     Log.w(TAG, "Detected VPN permission revoked during traffic polling (another VPN app active)")
                     handleVpnRevoked()
                     break
@@ -641,14 +825,14 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
                     tick = tick
                 )
                 _trafficStats.value = stats
-                if (AppSettingsRepository.isShowSpeedNotification(this@UnifiedVpnService)) {
+                if (_isWifiBypassed.value || AppSettingsRepository.isShowSpeedNotification(this@UnifiedVpnService)) {
                     updateNotification(stats)
                 } else {
                     cancelNotification()
                 }
                 delay(1000)
             }
-            if (!_isRunning.value && !EasyTierRepository.runtimeState.value.isRunning && !isRestartingVpn) {
+            if (!_isRunning.value && !_isWifiBypassed.value && !EasyTierRepository.runtimeState.value.isRunning && !isRestartingVpn) {
                 stopTrafficPollingAndNotification()
             }
         }
@@ -677,6 +861,8 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
 
     private fun buildNotification(stats: TrafficStats): Notification {
         val clashRunning = _isRunning.value
+        val wifiBypassed = _isWifiBypassed.value
+        val bypassSsid = _bypassedWifiSsid.value.ifBlank { "指定 Wi-Fi" }
         val etState = EasyTierRepository.runtimeState.value
         val etRunning = etState.isRunning
 
@@ -705,6 +891,18 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
         val bigText: String
 
         when {
+            wifiBypassed && etRunning -> {
+                val netName = etState.networkName.ifBlank { "easytier" }
+                titleText = "EasyTier · $netName ($etIpDisplay)"
+                contentText = "Wi-Fi「$bypassSsid」已自动直连 · ↓$etDownStr ↑$etUpStr"
+                bigText = "Mihomo 已绕过代理直连 (Wi-Fi: $bypassSsid)，离开后自动恢复\n" +
+                    "EasyTier: ↓ $etDownStr   ↑ $etUpStr (累计 ↓$etDownTotalStr ↑$etUpTotalStr)"
+            }
+            wifiBypassed -> {
+                titleText = "Mihomo · Wi-Fi 自动直连中"
+                contentText = "当前网络「$bypassSsid」已绕过代理直连"
+                bigText = "当前 Wi-Fi「$bypassSsid」命中直连规则，所有流量直连路由，离开该 Wi-Fi 后将自动恢复代理"
+            }
             clashRunning && etRunning -> {
                 titleText = "Mihomo($profileName) + EasyTier($etIpDisplay)"
                 contentText = "↓$clashDownStr ↑$clashUpStr | ↓$etDownStr ↑$etUpStr"
@@ -882,9 +1080,23 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     }
 
     private fun stopVpn() {
-        if (!_isRunning.value) return
+        if (!userWantsVpnActive && !_isRunning.value && !_isWifiBypassed.value) return
+        userWantsVpnActive = false
+        _isWifiBypassed.value = false
+        _bypassedWifiSsid.value = ""
+        _isBypassedServiceActive.value = false
         serviceScope.launch {
-            stopVpnInternal(shouldStopSelf = true)
+            vpnStateMutex.withLock {
+                if (_isRunning.value) {
+                    stopVpnInternal(shouldStopSelf = true)
+                } else if (EasyTierRepository.runtimeState.value.isRunning && VpnService.prepare(this@UnifiedVpnService) == null) {
+                    syncEasyTierStandaloneTun()
+                    ensureTrafficPollingStarted()
+                } else {
+                    stopTrafficPollingAndNotification()
+                    stopSelf()
+                }
+            }
         }
     }
 
@@ -928,8 +1140,12 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
     }
 
     private fun handleVpnRevoked() {
-        if (!_isRunning.value && !_isEasyTierTunActive.value && !isForegroundActive) return
+        if (!_isRunning.value && !_isWifiBypassed.value && !_isEasyTierTunActive.value && !isForegroundActive) return
         Log.i(TAG, "Handling VPN revoke: stopping Mihomo core, clearing notification, and stopping service")
+        userWantsVpnActive = false
+        _isWifiBypassed.value = false
+        _bypassedWifiSsid.value = ""
+        _isBypassedServiceActive.value = false
         setRunningState(false)
         _isEasyTierTunActive.value = false
         appliedEasyTierStandaloneSignature = ""
@@ -963,6 +1179,11 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
 
     override fun onDestroy() {
         super.onDestroy()
+        unregisterWifiNetworkMonitor()
+        userWantsVpnActive = false
+        _isWifiBypassed.value = false
+        _bypassedWifiSsid.value = ""
+        _isBypassedServiceActive.value = false
         if (activeService == this) {
             activeService = null
         }
@@ -1018,6 +1239,7 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
         const val ACTION_START_VPN = "top.xing2387.mihotier.action.START"
         const val ACTION_STOP_VPN = "top.xing2387.mihotier.action.STOP"
         const val ACTION_RESTART_VPN = "top.xing2387.mihotier.action.RESTART"
+        const val ACTION_REEVALUATE_WIFI_BYPASS = "top.xing2387.mihotier.action.REEVALUATE_WIFI_BYPASS"
         const val ACTION_SYNC_EASYTIER_TUN = "top.xing2387.mihotier.action.SYNC_EASYTIER_TUN"
         const val NOTIFICATION_CHANNEL_ID = "mihotier_vpn_traffic"
         const val NOTIFICATION_ID = 1001
@@ -1035,16 +1257,18 @@ class UnifiedVpnService : VpnService(), SocketProtectCallback, CoreEngineControl
         private val _isServiceRunning = MutableStateFlow(false)
         val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
 
+        private val _isBypassedServiceActive = MutableStateFlow(false)
+
         fun isRunning(): Boolean = _isServiceRunning.value
 
         fun reloadIfRunning(context: Context) {
-            if (_isServiceRunning.value) {
+            if (_isServiceRunning.value || _isBypassedServiceActive.value) {
                 try {
                     val intent = Intent(context, UnifiedVpnService::class.java).apply {
                         action = ACTION_RESTART_VPN
                     }
                     context.startService(intent)
-                    Log.i(TAG, "Triggered ACTION_RESTART_VPN for running service")
+                    Log.i(TAG, "Triggered ACTION_RESTART_VPN for running/bypassed service")
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to send ACTION_RESTART_VPN", e)
                 }

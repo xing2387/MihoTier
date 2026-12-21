@@ -1,7 +1,14 @@
 package top.xing2387.mihotier.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -27,6 +34,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +71,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import top.xing2387.mihotier.core.config.NetworkSettingsRepository
 import top.xing2387.mihotier.core.config.UserSelectionKey
 import top.xing2387.mihotier.core.util.RomFeatureDetector
+import top.xing2387.mihotier.core.util.WifiNetworkDetector
 import top.xing2387.mihotier.ui.theme.AppTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,11 +85,22 @@ fun ClashNetworkSettingsScreen(
     val context = LocalContext.current
     var savedSettings by remember { mutableStateOf(NetworkSettingsRepository.load()) }
     var currentSettings by remember { mutableStateOf(savedSettings) }
+    var wifiStatus by remember { mutableStateOf(WifiNetworkDetector.getCurrentWifiStatus(context)) }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(context)
+        if (!granted) {
+            Toast.makeText(context, "未授予位置权限，暂无法自动读取 Wi-Fi 名称", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(context)
                 val latest = NetworkSettingsRepository.load()
                 if (latest.accessControlPackages != savedSettings.accessControlPackages) {
                     savedSettings = savedSettings.copy(accessControlPackages = latest.accessControlPackages)
@@ -99,6 +119,7 @@ fun ClashNetworkSettingsScreen(
     var showUnsavedDialog by remember { mutableStateOf(false) }
     var showStackModeDialog by remember { mutableStateOf(false) }
     var showAccessControlDialog by remember { mutableStateOf(false) }
+    var showAddWifiSsidDialog by remember { mutableStateOf(false) }
 
     fun doSave() {
         NetworkSettingsRepository.save(currentSettings)
@@ -274,6 +295,91 @@ fun ClashNetworkSettingsScreen(
                             currentSettings = currentSettings.copy(systemProxy = it)
                         }
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Section Title: Wi-Fi Direct Bypass
+            Text(
+                text = "指定 Wi-Fi 自动直连 (Wi-Fi Direct Bypass)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = AppTheme.colors.textSecondary,
+                modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
+            )
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = AppTheme.colors.cardBackground),
+                border = BorderStroke(1.dp, AppTheme.colors.cardBorder),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    NetworkCardSwitchItem(
+                        icon = Icons.Default.Wifi,
+                        iconBg = AppTheme.colors.statusWarningBg,
+                        iconTint = AppTheme.colors.statusWarningText,
+                        title = "连入指定 Wi-Fi 时自动直连",
+                        subtitle = "连到自带代理的路由器 Wi-Fi 时自动绕过手机端代理，所有流量直连；离开后自动恢复代理",
+                        checked = currentSettings.wifiDirectBypassEnabled,
+                        onCheckedChange = { checked ->
+                            currentSettings = currentSettings.copy(wifiDirectBypassEnabled = checked)
+                            if (checked && !wifiStatus.hasLocationPermission) {
+                                locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                            }
+                        }
+                    )
+
+                    if (currentSettings.wifiDirectBypassEnabled) {
+                        HorizontalDivider(color = AppTheme.colors.divider, thickness = 1.dp)
+                        WifiDirectBypassDetailsSection(
+                            wifiStatus = wifiStatus,
+                            ssids = currentSettings.wifiDirectSsids,
+                            showBackgroundLocationHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                wifiStatus.hasLocationPermission &&
+                                !wifiStatus.hasBackgroundLocationPermission,
+                            onRefreshWifi = {
+                                wifiStatus = WifiNetworkDetector.getCurrentWifiStatus(context)
+                            },
+                            onRequestLocationPermission = {
+                                locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                            },
+                            onOpenLocationSettings = {
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "无法打开位置设置，请手动前往系统设置开启", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onOpenAppSettings = {
+                                try {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    )
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "无法打开应用详情页", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onAddSsid = { ssid ->
+                                val clean = ssid.trim()
+                                if (clean.isNotEmpty()) {
+                                    currentSettings = currentSettings.copy(
+                                        wifiDirectSsids = currentSettings.wifiDirectSsids + clean
+                                    )
+                                }
+                            },
+                            onRemoveSsid = { ssid ->
+                                currentSettings = currentSettings.copy(
+                                    wifiDirectSsids = currentSettings.wifiDirectSsids - ssid
+                                )
+                            },
+                            onOpenAddDialog = { showAddWifiSsidDialog = true }
+                        )
+                    }
                 }
             }
 
@@ -498,6 +604,21 @@ fun ClashNetworkSettingsScreen(
                     showAccessControlDialog = false
                 },
                 onDismiss = { showAccessControlDialog = false }
+            )
+        }
+
+        if (showAddWifiSsidDialog) {
+            AddWifiSsidDialog(
+                suggestedSsid = wifiStatus.ssid?.takeIf { s ->
+                    currentSettings.wifiDirectSsids.none { it.trim() == s.trim() }
+                },
+                onConfirm = { newSsid ->
+                    currentSettings = currentSettings.copy(
+                        wifiDirectSsids = currentSettings.wifiDirectSsids + newSsid
+                    )
+                    showAddWifiSsidDialog = false
+                },
+                onDismiss = { showAddWifiSsidDialog = false }
             )
         }
     }

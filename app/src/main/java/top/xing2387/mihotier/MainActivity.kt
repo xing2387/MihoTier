@@ -19,6 +19,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -49,9 +50,16 @@ class MainActivity : ComponentActivity() {
 
     private var vpnService: UnifiedVpnService? = null
     private var isBound = false
+    private var serviceObserverJobs: List<Job> = emptyList()
 
     private val _isVpnRunning = MutableStateFlow(false)
     val isVpnRunning = _isVpnRunning.asStateFlow()
+
+    private val _isWifiBypassed = MutableStateFlow(false)
+    val isWifiBypassed = _isWifiBypassed.asStateFlow()
+
+    private val _bypassedWifiSsid = MutableStateFlow("")
+    val bypassedWifiSsid = _bypassedWifiSsid.asStateFlow()
 
     private val _trafficStats = MutableStateFlow(TrafficStats())
     val trafficStats = _trafficStats.asStateFlow()
@@ -64,26 +72,41 @@ class MainActivity : ComponentActivity() {
             isBound = true
 
             // If another VPN is currently holding the system VPN permission, reset running state
-            if (VpnService.prepare(this@MainActivity) != null && svc.isRunning.value) {
+            if (VpnService.prepare(this@MainActivity) != null && (svc.isRunning.value || svc.isWifiBypassed.value)) {
                 _isVpnRunning.value = false
+                _isWifiBypassed.value = false
+                _bypassedWifiSsid.value = ""
                 Intent(this@MainActivity, UnifiedVpnService::class.java).apply {
                     action = UnifiedVpnService.ACTION_STOP_VPN
                 }.also { startService(it) }
             }
 
-            // Observe the flows
-            lifecycleScope.launch {
-                vpnService?.isRunning?.collect { _isVpnRunning.value = it }
-            }
-            lifecycleScope.launch {
-                vpnService?.trafficStats?.collect { _trafficStats.value = it }
-            }
+            serviceObserverJobs.forEach { it.cancel() }
+            serviceObserverJobs = listOf(
+                lifecycleScope.launch {
+                    svc.isRunning.collect { _isVpnRunning.value = it }
+                },
+                lifecycleScope.launch {
+                    svc.isWifiBypassed.collect { _isWifiBypassed.value = it }
+                },
+                lifecycleScope.launch {
+                    svc.bypassedWifiSsid.collect { _bypassedWifiSsid.value = it }
+                },
+                lifecycleScope.launch {
+                    svc.trafficStats.collect { _trafficStats.value = it }
+                }
+            )
+            svc.reevaluateWifiBypass()
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
+            serviceObserverJobs.forEach { it.cancel() }
+            serviceObserverJobs = emptyList()
             isBound = false
             vpnService = null
             _isVpnRunning.value = false
+            _isWifiBypassed.value = false
+            _bypassedWifiSsid.value = ""
         }
     }
 
@@ -122,11 +145,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         AppSettingsRepository.applyExcludeFromRecents(this)
         checkVpnStatus()
+        vpnService?.reevaluateWifiBypass()
     }
 
     private fun checkVpnStatus() {
-        if (_isVpnRunning.value && VpnService.prepare(this) != null) {
+        if ((_isVpnRunning.value || _isWifiBypassed.value) && VpnService.prepare(this) != null) {
             _isVpnRunning.value = false
+            _isWifiBypassed.value = false
+            _bypassedWifiSsid.value = ""
             Intent(this, UnifiedVpnService::class.java).apply {
                 action = UnifiedVpnService.ACTION_STOP_VPN
             }.also { startService(it) }
@@ -149,10 +175,14 @@ class MainActivity : ComponentActivity() {
                 NavHost(navController = navController, startDestination = "app_selection") {
                     composable("app_selection") {
                         val isRunning by isVpnRunning.collectAsState()
+                        val wifiBypassed by isWifiBypassed.collectAsState()
+                        val wifiBypassSsid by bypassedWifiSsid.collectAsState()
                         val stats by trafficStats.collectAsState()
 
                         AppSelectionScreen(
                             isRunning = isRunning,
+                            isWifiBypassed = wifiBypassed,
+                            bypassedWifiSsid = wifiBypassSsid,
                             trafficStats = stats,
                             onToggleVpn = { toggleVpn() },
                             onNavigateToClash = { navController.navigate("clash") },
@@ -177,6 +207,8 @@ class MainActivity : ComponentActivity() {
                     }
                     composable("clash") {
                         val isRunning by isVpnRunning.collectAsState()
+                        val wifiBypassed by isWifiBypassed.collectAsState()
+                        val wifiBypassSsid by bypassedWifiSsid.collectAsState()
                         val stats by trafficStats.collectAsState()
 
                         ClashMainScreen(
@@ -187,6 +219,8 @@ class MainActivity : ComponentActivity() {
                             onNavigateToConnections = { navController.navigate("clash_connections") },
                             onNavigateToLogs = { navController.navigate("clash_logs") },
                             isRunning = isRunning,
+                            isWifiBypassed = wifiBypassed,
+                            bypassedWifiSsid = wifiBypassSsid,
                             trafficStats = stats,
                             onToggleVpn = { toggleVpn() },
                             onRestartVpn = { vpnService?.restartVpn() }
@@ -284,8 +318,9 @@ class MainActivity : ComponentActivity() {
                     }
                     composable("clash_settings_network") {
                         val isRunning by isVpnRunning.collectAsState()
+                        val wifiBypassed by isWifiBypassed.collectAsState()
                         ClashNetworkSettingsScreen(
-                            isRunning = isRunning,
+                            isRunning = isRunning || wifiBypassed,
                             onRestartVpn = { vpnService?.restartVpn() },
                             onNavigateToAppSelection = { navController.navigate("clash_access_control_packages") },
                             onNavigateBack = { navController.popBackStack() }

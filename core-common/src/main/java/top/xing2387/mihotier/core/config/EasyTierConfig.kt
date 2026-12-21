@@ -117,6 +117,7 @@ data class EasyTierNetworkProfile(
             NetworkingMethod.PUBLIC_SERVER -> {
                 if (publicServerUrl.isNotBlank()) listOf(publicServerUrl.trim()) else emptyList()
             }
+
             NetworkingMethod.MANUAL -> peerUrls.map { it.trim() }.filter { it.isNotEmpty() }
             NetworkingMethod.STANDALONE -> emptyList()
         }
@@ -288,8 +289,10 @@ object EasyTierRepository {
 
     @Volatile
     private var lastTrafficSampleTimeMs: Long = 0L
+
     @Volatile
     private var lastRxTotalBytes: Long = 0L
+
     @Volatile
     private var lastTxTotalBytes: Long = 0L
 
@@ -465,6 +468,7 @@ object EasyTierRepository {
                     return "公共服务器地址缺少协议前缀 (例如 tcp:// 或 udp://)"
                 }
             }
+
             NetworkingMethod.MANUAL -> {
                 val validPeers = profile.peerUrls.map { it.trim() }.filter { it.isNotEmpty() }
                 if (validPeers.isEmpty()) {
@@ -476,6 +480,7 @@ object EasyTierRepository {
                     }
                 }
             }
+
             NetworkingMethod.STANDALONE -> {
                 // Standalone doesn't require peers
             }
@@ -624,7 +629,7 @@ object EasyTierRepository {
     fun refreshRuntimeStatus(activeProfile: EasyTierNetworkProfile? = null) {
         try {
             val statusJsonStr = EasyTierBridge.getNodeStatus()
-            val json = JSONObject(statusJsonStr)
+            val json = runCatching { JSONObject(statusJsonStr) }.getOrElse { JSONObject("{}") }
             val running = json.optBoolean("running", false)
             if (!running) {
                 lastTrafficSampleTimeMs = 0
@@ -1019,9 +1024,17 @@ object EasyTierRepository {
                         val str = eventVal?.toString().orEmpty()
                         val trimmed = str.trim()
                         if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                            try { "\n" + JSONObject(trimmed).toString(2) } catch (_: Exception) { " $str" }
+                            try {
+                                "\n" + JSONObject(trimmed).toString(2)
+                            } catch (_: Exception) {
+                                " $str"
+                            }
                         } else if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-                            try { "\n" + JSONArray(trimmed).toString(2) } catch (_: Exception) { " $str" }
+                            try {
+                                "\n" + JSONArray(trimmed).toString(2)
+                            } catch (_: Exception) {
+                                " $str"
+                            }
                         } else {
                             " $str"
                         }

@@ -13,6 +13,8 @@ interface CoreEngineController {
     val isRunning: StateFlow<Boolean>
     val trafficStats: StateFlow<TrafficStats>
     val isEasyTierTunActive: StateFlow<Boolean>
+    val isWifiBypassed: StateFlow<Boolean>
+    val bypassedWifiSsid: StateFlow<String>
 
     fun start()
     fun stop()
@@ -27,6 +29,8 @@ object CoreEngineBridge {
     private val _fallbackRunning = MutableStateFlow(false)
     private val _fallbackStats = MutableStateFlow(TrafficStats())
     private val _fallbackTunActive = MutableStateFlow(false)
+    private val _fallbackWifiBypassed = MutableStateFlow(false)
+    private val _fallbackBypassedWifiSsid = MutableStateFlow("")
 
     @Volatile
     var controller: CoreEngineController? = null
@@ -39,6 +43,12 @@ object CoreEngineBridge {
 
     val isEasyTierTunActive: StateFlow<Boolean>
         get() = controller?.isEasyTierTunActive ?: _fallbackTunActive.asStateFlow()
+
+    val isWifiBypassed: StateFlow<Boolean>
+        get() = controller?.isWifiBypassed ?: _fallbackWifiBypassed.asStateFlow()
+
+    val bypassedWifiSsid: StateFlow<String>
+        get() = controller?.bypassedWifiSsid ?: _fallbackBypassedWifiSsid.asStateFlow()
 
     fun start() {
         controller?.start()

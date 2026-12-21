@@ -58,7 +58,9 @@ data class NetworkSettings(
     val accessControlPackages: Set<String> = emptySet(),
     val enableMultiUserRouting: Boolean = true,
     val cloneAccessControlMode: String = "Allow all apps",
-    val userNetworkPolicies: List<UserNetworkPolicy> = emptyList()
+    val userNetworkPolicies: List<UserNetworkPolicy> = emptyList(),
+    val wifiDirectBypassEnabled: Boolean = false,
+    val wifiDirectSsids: Set<String> = emptySet()
 )
 
 object NetworkSettingsRepository {
@@ -82,7 +84,9 @@ object NetworkSettingsRepository {
             accessControlPackages = store.getStringSet("access_control_packages", emptySet()),
             enableMultiUserRouting = store.getBoolean("enable_multi_user_routing", true),
             cloneAccessControlMode = store.getString("clone_access_control_mode", "Allow all apps") ?: "Allow all apps",
-            userNetworkPolicies = decodePolicies(store.getString("user_network_policies", null))
+            userNetworkPolicies = decodePolicies(store.getString("user_network_policies", null)),
+            wifiDirectBypassEnabled = store.getBoolean("wifi_direct_bypass_enabled", false),
+            wifiDirectSsids = store.getStringSet("wifi_direct_ssids", emptySet())
         )
     }
 
@@ -100,6 +104,8 @@ object NetworkSettingsRepository {
         store.putBoolean("enable_multi_user_routing", settings.enableMultiUserRouting)
         store.putString("clone_access_control_mode", settings.cloneAccessControlMode)
         store.putString("user_network_policies", encodePolicies(settings.userNetworkPolicies))
+        store.putBoolean("wifi_direct_bypass_enabled", settings.wifiDirectBypassEnabled)
+        store.putStringSet("wifi_direct_ssids", settings.wifiDirectSsids)
     }
 
     private fun decodePolicies(raw: String?): List<UserNetworkPolicy> {

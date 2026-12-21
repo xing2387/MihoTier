@@ -40,6 +40,12 @@ class DesktopCoreEngineController : CoreEngineController {
     private val _isEasyTierTunActive = MutableStateFlow(false)
     override val isEasyTierTunActive: StateFlow<Boolean> = _isEasyTierTunActive.asStateFlow()
 
+    private val _isWifiBypassed = MutableStateFlow(false)
+    override val isWifiBypassed: StateFlow<Boolean> = _isWifiBypassed.asStateFlow()
+
+    private val _bypassedWifiSsid = MutableStateFlow("")
+    override val bypassedWifiSsid: StateFlow<String> = _bypassedWifiSsid.asStateFlow()
+
     private var mihomoProcess: Process? = null
     private var trafficJob: Job? = null
     private var logReaderJob: Job? = null

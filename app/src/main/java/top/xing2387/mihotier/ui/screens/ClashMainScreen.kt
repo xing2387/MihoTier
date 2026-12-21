@@ -110,6 +110,8 @@ fun ClashMainScreen(
     onNavigateToConnections: () -> Unit = {},
     onNavigateToLogs: () -> Unit = {},
     isRunning: Boolean = false,
+    isWifiBypassed: Boolean = false,
+    bypassedWifiSsid: String = "",
     trafficStats: TrafficStats = TrafficStats(),
     onToggleVpn: () -> Unit = {},
     onRestartVpn: () -> Unit = {}
@@ -498,12 +500,20 @@ fun ClashMainScreen(
                                         .size(8.dp)
                                         .clip(CircleShape)
                                         .background(
-                                            if (isRunning) Color(0xFF22C55E) else Color(0xFF94A3B8)
+                                            when {
+                                                isRunning -> Color(0xFF22C55E)
+                                                isWifiBypassed -> Color(0xFFF59E0B)
+                                                else -> Color(0xFF94A3B8)
+                                            }
                                         )
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isRunning) "已连接 · ${formatVpnDuration(durationSeconds)}" else "未连接",
+                                    text = when {
+                                        isRunning -> "已连接 · ${formatVpnDuration(durationSeconds)}"
+                                        isWifiBypassed -> "已自动直连 · ${bypassedWifiSsid.ifBlank { "Wi-Fi" }}"
+                                        else -> "未连接"
+                                    },
                                     color = Color.White,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Medium
@@ -511,7 +521,7 @@ fun ClashMainScreen(
                             }
 
                             Switch(
-                                checked = isRunning,
+                                checked = isRunning || isWifiBypassed,
                                 onCheckedChange = { onToggleVpn() },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.White,

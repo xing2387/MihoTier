@@ -17,9 +17,20 @@ object EasyTierNative : EasyTierEngine {
     init {
         try {
             System.loadLibrary("easytier")
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.e("EasyTierNative", "Failed to load native library easytier", t)
         }
         EasyTierBridge.engine = this
+    }
+
+    /**
+     * Explicitly triggers object initialization so `libeasytier` is loaded
+     * and [EasyTierBridge.engine] is registered before any repository calls.
+     */
+    fun ensureInitialized() {
+        if (EasyTierBridge.engine == null) {
+            EasyTierBridge.engine = this
+        }
     }
 
     override fun validateConfig(configToml: String): String = nativeValidateConfig(configToml)
